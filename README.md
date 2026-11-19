@@ -26,7 +26,7 @@ app.
   long touch. An action with nothing picked gets whatever the others don't use.
 - **Wide dial slots**: a dial's slot can fill two to four touch-strip
   segments, with the dials it covers working for it. Plugins are told the width
-  (`span`) so they can draw that wide.
+  (`span`) so they can draw that wide, and which dial was used (`segment`).
 - **Automatic page switching** by focused window (class, title, any game, or
   particular Steam games picked from your libraries) on Hyprland. A page for
   particular games wins over a page for any game.

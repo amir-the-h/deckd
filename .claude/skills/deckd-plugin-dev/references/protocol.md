@@ -57,7 +57,11 @@ UI (`"span"` in the page file). Every event for a dial action carries `payload.s
 width changes gets `willDisappear` and then `willAppear` with the new value. Draw `200 × span` by
 100 pixels to use the room. Images and layouts made for one segment are stretched to the wider
 area. The covered dials turn, push and tap for the wide slot; `tapPos` is relative to its left edge.
-Elgato's software never sends `span`, so treat a missing value as 1.
+On a slot wider than one segment, input events (`dialRotate`, `dialDown`/`dialUp`, `touchTap`, and
+`keyDown`/`keyUp` for key-only actions) also carry `payload.segment`: which of its dials was used,
+0 being the leftmost, so each dial can do something different. `pressed` on `dialRotate` is true
+only while that same dial is held down.
+Elgato's software never sends `span` or `segment`, so treat a missing value as 1 and 0.
 
 | Event | When | Extra payload |
 |---|---|---|
