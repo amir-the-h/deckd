@@ -48,6 +48,8 @@ struct Press {
     id: u64,
     page: String,
     held: bool,
+    /// Which dial of a wide dial slot was pushed (0 for keys and one-segment slots).
+    segment: u8,
 }
 
 /// Where an action instance lives, for looking it up by context.
@@ -83,8 +85,10 @@ pub struct DeckActor {
     brightness: u8,
     presses: HashMap<InputId, Press>,
     next_press: u64,
-    /// A tap waiting to see if it becomes a double tap: press id and page.
-    taps: HashMap<InputId, (u64, String)>,
+    /// A tap waiting to see if it becomes a double tap: press id, page and dial segment.
+    taps: HashMap<InputId, (u64, String, u8)>,
+    /// Which dial of a wide dial slot the input being handled came from, sent to plugins as `segment`.
+    segment: u8,
     live: HashMap<String, Live>,
     dirty: HashSet<InputId>,
     /// Latest MangoHud stats (None when no game is running).
@@ -193,6 +197,7 @@ impl DeckActor {
             presses: HashMap::new(),
             next_press: 0,
             taps: HashMap::new(),
+            segment: 0,
             live: HashMap::new(),
             dirty: HashSet::new(),
             mango: None,
@@ -297,7 +302,8 @@ impl DeckActor {
             Event::Hw(u) => self.on_hw(u).await,
             Event::HoldTimer(input, id) => self.on_hold(input, id).await,
             Event::TapTimer(input, id) => {
-                if let Some((_, page)) = self.taps.remove(&input).filter(|(t, _)| *t == id) {
+                if let Some((_, page, segment)) = self.taps.remove(&input).filter(|(t, ..)| *t == id) {
+                    self.segment = segment;
                     self.tap(input, &page, Gesture::Tap).await;
                 }
             }
@@ -588,15 +594,23 @@ impl DeckActor {
     async fn on_hw(&mut self, u: DeviceStateUpdate) {
         tracing::debug!("{u:?}");
         let page = self.current.clone();
+        self.segment = 0;
         match u {
             DeviceStateUpdate::ButtonDown(k) => self.press_down(InputId::Key(k)).await,
             DeviceStateUpdate::ButtonUp(k) => self.press_up(InputId::Key(k)).await,
-            // A dial under a wider slot acts as that slot's dial.
-            DeviceStateUpdate::EncoderDown(d) => self.press_down(InputId::Dial(self.dial_owner(&page, d).0)).await,
+            // A dial under a wider slot acts as that slot's dial; plugins learn which one it was.
+            DeviceStateUpdate::EncoderDown(d) => {
+                let owner = self.dial_owner(&page, d).0;
+                self.segment = d - owner;
+                self.press_down(InputId::Dial(owner)).await
+            }
             DeviceStateUpdate::EncoderUp(d) => self.press_up(InputId::Dial(self.dial_owner(&page, d).0)).await,
             DeviceStateUpdate::EncoderTwist(d, ticks) => {
-                let input = InputId::Dial(self.dial_owner(&page, d).0);
-                let pressed = self.presses.contains_key(&input);
+                let owner = self.dial_owner(&page, d).0;
+                self.segment = d - owner;
+                let input = InputId::Dial(owner);
+                // Pressed only if this same dial is held down, not another one of a wide slot.
+                let pressed = self.presses.get(&input).is_some_and(|p| p.segment == self.segment);
                 let cw = ticks > 0;
                 self.dispatch(input, &page, Gesture::Turn(cw), Fire::Rotate(ticks), |me, a| {
                     if me.supports_encoder(a) {
@@ -613,6 +627,7 @@ impl DeckActor {
                 let long = matches!(u, DeviceStateUpdate::TouchScreenLongPress(..));
                 let (seg, local_x) = self.segment_at(x);
                 let d = self.dial_owner(&page, seg).0;
+                self.segment = seg - d;
                 let seg_w = self.segment_size().map_or(200, |(w, _)| w) as u16;
                 let local_x = local_x + (seg - d) as u16 * seg_w;
                 let input = InputId::Dial(d);
@@ -644,7 +659,7 @@ impl DeckActor {
         self.next_press += 1;
         let id = self.next_press;
         let page = self.current.clone();
-        self.presses.insert(input, Press { id, page: page.clone(), held: false });
+        self.presses.insert(input, Press { id, page: page.clone(), held: false, segment: self.segment });
 
         let tx = self.tx.clone();
         tokio::spawn(async move {
@@ -667,6 +682,7 @@ impl DeckActor {
         let Some(press) = self.presses.get_mut(&input).filter(|p| p.id == id) else { return };
         press.held = true;
         let page = press.page.clone();
+        self.segment = press.segment;
         self.dispatch(input, &page, Gesture::Hold, Fire::Press, |me, a| me.send_click(a, input)).await;
     }
 
@@ -674,6 +690,8 @@ impl DeckActor {
         // Release goes to the page the press started on, even if the press switched pages.
         let Some(press) = self.presses.remove(&input) else { return };
         let page = press.page;
+        // The release belongs to the dial that was pushed.
+        self.segment = press.segment;
         if let Some(slot) = self.slot(&page, input) {
             let raw: Vec<_> = slot.actions.iter().filter(|a| slot.raw_press(a) && self.is_plugin(a)).cloned().collect();
             for a in raw {
@@ -686,10 +704,10 @@ impl DeckActor {
         if !self.slot(&page, input).is_some_and(Slot::wants_double) {
             return self.tap(input, &page, Gesture::Tap).await;
         }
-        if self.taps.remove(&input).is_some_and(|(_, p)| p == page) {
+        if self.taps.remove(&input).is_some_and(|(_, p, _)| p == page) {
             return self.tap(input, &page, Gesture::Double).await;
         }
-        self.taps.insert(input, (press.id, page));
+        self.taps.insert(input, (press.id, page, press.segment));
         let tx = self.tx.clone();
         tokio::spawn(async move {
             tokio::time::sleep(DOUBLE_TAP).await;
@@ -757,7 +775,12 @@ impl DeckActor {
         // Not in Elgato's protocol: how many segments a dial slot fills, so a plugin can draw that wide.
         if let InputId::Dial(d) = input {
             let page = self.index.get(&a.context).map_or(self.current.as_str(), |l| l.page.as_str());
-            payload["span"] = json!(self.dial_owner(page, d).1);
+            let span = self.dial_owner(page, d).1;
+            payload["span"] = json!(span);
+            // Also not Elgato's: which of a wide slot's dials an input event came from, 0 = leftmost.
+            if span > 1 && matches!(event, "dialRotate" | "dialDown" | "dialUp" | "dialPress" | "touchTap" | "keyDown" | "keyUp") {
+                payload["segment"] = json!(self.segment);
+            }
         }
         if let (Some(p), Value::Object(extra)) = (payload.as_object_mut(), extra) {
             p.extend(extra);
